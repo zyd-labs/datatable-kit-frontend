@@ -15,7 +15,7 @@ PrimeVue 4 + Tailwind 4 tabanlı projeler için yeniden kullanılabilir DataTabl
 - Pinia `useDatatableStore`: Tablolar arası durum yönetimi (`first`, `rows`, `filters`, `sortField` vb.).
 - Http adapter katmanı: Projeye özel axios/fetch wrapper’ınızı kolayca bağlayın.
 - TypeScript desteği: `ColumnDef`, `DataTableLoadResult`, `DataViewMode`, `ColumnCardConfig`, `ColumnMobileConfig`, `DataTableState`, `ControlledSort`, `DataTableRowClassResolver` vb. tipler.
-- `controlledFilters` / `extraFilters` / `controlledSort` / `rowClass`: dışarıdan filtre ve satır özelleştirmesi, tabloyu yeniden kurmadan.
+- `controlledFilters` / `extraFilters` / `contextFilters` / `controlledSort` / `rowClass`: dışarıdan filtre ve satır özelleştirmesi, tabloyu yeniden kurmadan.
 - `loaded` event: Başarılı veri yüklemesinden sonra `{ data, total, meta? }` payload’ı ile tetiklenir.
 
 ## Kurulum
@@ -132,6 +132,8 @@ console.log(result.data, result.total);
 - `defaultFilter` ile tablo ilk açıldığında uygulanan varsayılan filtreyi belirleyebilirsiniz.
 - `controlledFilters` kolon filtrelerini tabloyu yeniden kurmadan günceller. Genel arama korunur.
 - `extraFilters` kolon listesinde olmayan backend filtrelerini istekte tutar.
+- `contextFilters` zorunlu (mandatory) kapsam filtreleridir: list/export isteklerine uygulanır, aktif filtre chip/count ve düzenlenebilir filtre UI’sinden gizlenir, clear-all / tekil kaldırma / sort / search / pagination boyunca korunur, çakışan kullanıcı filtrelerini ezer, persist edilen kullanıcı filtre state’ine yazılmaz. Değişince pagination sıfırlanır, stale list/export iptal edilir ve önceki context satırları temizlenir.
+- İstek birleşim önceliği: `columnFilters` → `extraFilters` → `contextFilters` (son yazan kazanır).
 - `controlledSort` dışarıdan sıralamayı, filtreyle aynı güncellemede değiştirir.
 - `rowClass` satır ve kart görünümüne sınıf verir.
 - `render` ile Vue bileşeni veya fonksiyon referansı sağlayarak hücreyi özelleştirebilirsiniz.
@@ -143,9 +145,20 @@ console.log(result.data, result.total);
   :columns="columns"
   :controlled-filters="quickFilters"
   :extra-filters="backendOnlyFilters"
+  :context-filters="scopeFilters"
   :controlled-sort="sort"
   :row-class="(row) => row.is_overdue ? 'row-overdue' : undefined"
 />
+```
+
+```ts
+// Örnek: route/tenant kapsamı — kullanıcı UI’de görmez/düzenleyemez, istekte her zaman gider
+const scopeFilters = computed(() => ({
+  tenant_id: {
+    operator: "and",
+    constraints: [{ matchMode: "equals", value: route.params.tenantId }],
+  },
+}));
 ```
 
 ```ts

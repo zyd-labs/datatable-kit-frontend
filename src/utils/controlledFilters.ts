@@ -99,12 +99,41 @@ export function mergeControlledFilters(options: {
     };
 }
 
+/**
+ * Merge filters for list/export requests.
+ * Precedence (last wins): columnFilters → extraFilters → contextFilters.
+ */
 export function mergeRequestFilters(
     columnFilters: Record<string, DataTableFilter>,
-    extraFilters: Record<string, DataTableFilter>,
+    extraFilters: Record<string, DataTableFilter> = {},
+    contextFilters: Record<string, DataTableFilter> = {},
 ): Record<string, DataTableFilter> {
     return {
         ...columnFilters,
         ...extraFilters,
+        ...contextFilters,
+    };
+}
+
+/** User-visible filters (chips / counts). Context filters stay out of the UI. */
+export function mergeUserFacingFilters(
+    columnFilters: Record<string, DataTableFilter>,
+    extraFilters: Record<string, DataTableFilter> = {},
+): Record<string, DataTableFilter> {
+    return mergeRequestFilters(columnFilters, extraFilters);
+}
+
+export function hasContextFiltersChanged(
+    previous: Record<string, DataTableFilter> | undefined | null,
+    next: Record<string, DataTableFilter> | undefined | null,
+): boolean {
+    return JSON.stringify(previous ?? {}) !== JSON.stringify(next ?? {});
+}
+
+/** Clear visible rows when context changes so previous-context data cannot linger. */
+export function buildContextInvalidationPatch(): { data: []; total: 0 } {
+    return {
+        data: [],
+        total: 0,
     };
 }

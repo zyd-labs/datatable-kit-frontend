@@ -132,7 +132,12 @@ console.log(result.data, result.total);
 - `defaultFilter` ile tablo ilk açıldığında uygulanan varsayılan filtreyi belirleyebilirsiniz.
 - `controlledFilters` kolon filtrelerini tabloyu yeniden kurmadan günceller. Genel arama korunur.
 - `extraFilters` kolon listesinde olmayan backend filtrelerini istekte tutar.
-- `contextFilters` zorunlu (mandatory) kapsam filtreleridir: list/export isteklerine uygulanır, aktif filtre chip/count ve düzenlenebilir filtre UI’sinden gizlenir, clear-all / tekil kaldırma / sort / search / pagination boyunca korunur, çakışan kullanıcı filtrelerini ezer, persist edilen kullanıcı filtre state’ine yazılmaz. Değişince pagination sıfırlanır, stale list/export iptal edilir ve önceki context satırları temizlenir.
+- `contextFilters` zorunlu (mandatory) kapsam filtreleridir:
+  - List/export isteklerine uygulanır; çakışan kolon/`extraFilters`/`controlledFilters` anahtarlarını ezer.
+  - Context anahtarları (`resolveFilterKey` alias’ları dahil) chip/count, desktop/mobile filter kontrolleri, kullanıcı filter state’i ve `filter-change` payload’ından çıkarılır. Kolon görüntüleme, sort ve card metadata korunur; orijinal `ColumnDef` mutate edilmez.
+  - Explicit ama boş/geçersiz context constraint’leri isteği sessizce genişletmek yerine list/export’u bloklar. Prop yoksa veya `{}` ise önceki unscoped davranış korunur.
+  - Context değişince list/export iptal edilir; data/total/selection/expanded temizlenir; pagination sıfırlanır; yalnızca geçerli context ile fetch yapılır.
+  - Clear-all, tekil kaldırma, sort, search ve pagination boyunca context korunur; persist edilen kullanıcı filter state’ine yazılmaz.
 - İstek birleşim önceliği: `columnFilters` → `extraFilters` → `contextFilters` (son yazan kazanır).
 - `controlledSort` dışarıdan sıralamayı, filtreyle aynı güncellemede değiştirir.
 - `rowClass` satır ve kart görünümüne sınıf verir.

@@ -2,7 +2,7 @@
     <div class="datatable-kit-root">
         <DataTableCards
             v-if="useCardsPresentation"
-            :columns="columns"
+            :columns="filterUiColumns"
             :rows="cardRows"
             :first="tableState?.first ?? 0"
             :rows-per-page="tableState?.rows ?? defaultRows"
@@ -72,7 +72,7 @@
             :filters="filters"
             :global-filter-fields="globalFilterFields"
             :global-search-value="globalSearchValue"
-            :columns="columns"
+            :columns="filterUiColumns"
             :visible-columns="visibleColumns"
             :actions-header="actionsHeader"
             :selection-mode="selectionMode"
@@ -182,13 +182,18 @@ import type {
     FilterConstraint,
     ResponsiveMode,
 } from '../types/datatable';
+import { mergeControlledFilters } from '../utils/controlledFilters';
 import {
+    areMandatoryContextFiltersValid,
     buildContextInvalidationPatch,
-    hasContextFiltersChanged,
-    mergeControlledFilters,
-    mergeRequestFilters,
+    collectContextFilterKeys,
+    disableContextFilterControls,
     mergeUserFacingFilters,
-} from '../utils/controlledFilters';
+    omitContextFilterKeys,
+    resolveScopedRequestFilters,
+    serializeContextFilters,
+    snapshotContextFilters,
+} from '../utils/contextFilters';
 import {
     buildFilterForColumn,
     getDefaultMatchMode,
@@ -281,7 +286,7 @@ const contextFiltersState = ref<Record<string, DataTableFilter>>({});
 const pinnedFilterKeys = ref<string[]>([]);
 let hydrated = false;
 let lastExternalSignature = '';
-let lastContextFilters: Record<string, DataTableFilter> = {};
+let lastContextSignature = serializeContextFilters(undefined);
 const selectedRows = ref<unknown[]>([]);
 const globalSearchValue = ref('');
 const globalSearchDebounceTimer = ref<ReturnType<typeof setTimeout> | null>(null);
@@ -351,6 +356,17 @@ const expandedRowsModel = computed({
     },
 });
 
+const clearExpandedRows = (): void => {
+    expandedRowsModel.value = {};
+};
+
+const contextFilterKeys = computed(() => collectContextFilterKeys(contextFiltersState.value));
+
+const filterUiColumns = computed(() => disableContextFilterControls(
+    props.columns,
+    contextFilterKeys.value,
+));
+
 const tableState = computed(() => {
     const state = store.tables[props.tableKey];
     if (!state) {
@@ -383,7 +399,14 @@ const cardRows = computed(() => {
 const userFacingFilters = computed(() => mergeUserFacingFilters(
     filters.value,
     extraFiltersState.value,
+    contextFilterKeys.value,
 ));
+
+const sanitizeUserFilters = (
+    nextFilters: Record<string, DataTableFilter>,
+): Record<string, DataTableFilter> => {
+    return omitContextFilterKeys(nextFilters, contextFilterKeys.value);
+};
 
 const activeFilterRows = computed<ActiveFilterRow[]>(() => {
     const rows: ActiveFilterRow[] = [];
@@ -446,10 +469,19 @@ watch(
 
 const initFilters = (): Record<string, DataTableFilter> => {
     const filterObj: Record<string, DataTableFilter> = {};
+    const contextKeys = contextFilterKeys.value;
+
     props.columns.forEach((col) => {
-        if (col.filter !== false) {
-            filterObj[resolveFilterKey(col)] = buildFilterForColumn(col);
+        if (col.filter === false) {
+            return;
         }
+
+        const filterKey = resolveFilterKey(col);
+        if (contextKeys.has(filterKey)) {
+            return;
+        }
+
+        filterObj[filterKey] = buildFilterForColumn(col);
     });
     filters.value = filterObj;
     return filterObj;
@@ -458,14 +490,21 @@ const initFilters = (): Record<string, DataTableFilter> => {
 const syncFilterStateWithColumns = (columns: ColumnDef[]) => {
     const nextFilters = { ...filters.value };
     const allowedKeys = new Set<string>();
+    const contextKeys = contextFilterKeys.value;
 
     columns.forEach((col) => {
-        if (col.filter !== false) {
-            const filterKey = resolveFilterKey(col);
-            allowedKeys.add(filterKey);
-            if (!Object.prototype.hasOwnProperty.call(nextFilters, filterKey)) {
-                nextFilters[filterKey] = buildFilterForColumn(col);
-            }
+        if (col.filter === false) {
+            return;
+        }
+
+        const filterKey = resolveFilterKey(col);
+        if (contextKeys.has(filterKey)) {
+            return;
+        }
+
+        allowedKeys.add(filterKey);
+        if (!Object.prototype.hasOwnProperty.call(nextFilters, filterKey)) {
+            nextFilters[filterKey] = buildFilterForColumn(col);
         }
     });
 
@@ -474,14 +513,18 @@ const syncFilterStateWithColumns = (columns: ColumnDef[]) => {
             return;
         }
 
-        if (!allowedKeys.has(field) && !pinnedFilterKeys.value.includes(field)) {
+        if (
+            contextKeys.has(field)
+            || (!allowedKeys.has(field) && !pinnedFilterKeys.value.includes(field))
+        ) {
             delete nextFilters[field];
         }
     });
 
-    filters.value = nextFilters;
+    const sanitized = sanitizeUserFilters(nextFilters);
+    filters.value = sanitized;
     if (tableState.value) {
-        store.patch(props.tableKey, { filters: nextFilters });
+        store.patch(props.tableKey, { filters: sanitized });
     }
 };
 
@@ -490,17 +533,24 @@ const fetchData = async () => {
         return;
     }
 
-    try {
-        const cleanedFilters = mergeRequestFilters(
-            cleanFilters(tableState.value.filters as Record<string, DataTableFilter>),
-            cleanFilters(extraFiltersState.value),
-            cleanFilters(contextFiltersState.value),
-        );
+    const scoped = resolveScopedRequestFilters({
+        columnFilters: tableState.value.filters as Record<string, DataTableFilter>,
+        extraFilters: extraFiltersState.value,
+        contextFilters: contextFiltersState.value,
+    });
 
+    if (!scoped.allowed) {
+        store.patch(props.tableKey, {
+            ...buildContextInvalidationPatch(),
+        });
+        return;
+    }
+
+    try {
         const params: Record<string, unknown> = {
             first: tableState.value.first,
             rows: tableState.value.rows,
-            filters: cleanedFilters,
+            filters: scoped.filters,
             global: tableState.value.globalFilter,
         };
 
@@ -587,12 +637,13 @@ const onMobileSort = (payload: { sortField?: string; sortOrder?: 1 | -1 }) => {
 
 const applyFilterChange = (nextFilters: Record<string, DataTableFilter>) => {
     const currentFilters = (tableState.value?.filters ?? {}) as Record<string, DataTableFilter>;
+    const sanitized = sanitizeUserFilters(nextFilters);
 
-    filters.value = nextFilters;
-    store.patch(props.tableKey, { filters: nextFilters, first: 0 });
-    emit('filter-change', nextFilters);
+    filters.value = sanitized;
+    store.patch(props.tableKey, { filters: sanitized, first: 0 });
+    emit('filter-change', sanitized);
 
-    const nextCleanedFilters = cleanFilters(nextFilters);
+    const nextCleanedFilters = cleanFilters(sanitized);
     const currentCleanedFilters = cleanFilters(currentFilters);
 
     if (JSON.stringify(nextCleanedFilters) === JSON.stringify(currentCleanedFilters)) {
@@ -612,7 +663,7 @@ const onMobileFiltersUpdate = (nextFilters: Record<string, DataTableFilter>) => 
 };
 
 const onDesktopFiltersUpdate = (nextFilters: Record<string, DataTableFilter>) => {
-    filters.value = nextFilters;
+    filters.value = sanitizeUserFilters(nextFilters);
 };
 
 const onClearFilterConstraint = (payload: { field: string; constraintIndex: number }) => {
@@ -674,25 +725,53 @@ watch(visibleColumns, (newVal) => {
     columnVisibilityState = writeHiddenColumnState(storageKey.value, hidden, columnVisibilityState);
 }, { deep: true });
 
+const contextSignature = computed(() => serializeContextFilters(props.contextFilters));
+
 const externalSignature = computed(() => JSON.stringify({
     controlledFilters: props.controlledFilters ?? {},
     extraFilters: props.extraFilters ?? {},
-    contextFilters: props.contextFilters ?? {},
+    contextFilters: contextSignature.value,
     controlledSort: props.controlledSort ?? null,
 }));
 
 const applyExternalQuery = (resetPage: boolean): void => {
+    contextFiltersState.value = snapshotContextFilters(props.contextFilters);
+    const contextKeys = collectContextFilterKeys(contextFiltersState.value);
+
+    // Restore column filter slots released when a context key goes away.
+    const withColumnDefaults: Record<string, DataTableFilter> = {
+        ...omitContextFilterKeys(filters.value, contextKeys),
+    };
+    props.columns.forEach((col) => {
+        if (col.filter === false) {
+            return;
+        }
+
+        const filterKey = resolveFilterKey(col);
+        if (contextKeys.has(filterKey)) {
+            return;
+        }
+
+        if (!Object.prototype.hasOwnProperty.call(withColumnDefaults, filterKey)) {
+            withColumnDefaults[filterKey] = buildFilterForColumn(col);
+        }
+    });
+
+    const controlledIncoming = omitContextFilterKeys(
+        props.controlledFilters ?? {},
+        contextKeys,
+    );
+
     const merged = mergeControlledFilters({
-        current: filters.value,
-        incoming: props.controlledFilters ?? {},
-        previousKeys: pinnedFilterKeys.value,
+        current: withColumnDefaults,
+        incoming: controlledIncoming,
+        previousKeys: pinnedFilterKeys.value.filter((key) => !contextKeys.has(key)),
         columns: props.columns,
     });
 
-    pinnedFilterKeys.value = merged.keys;
-    filters.value = merged.filters;
+    pinnedFilterKeys.value = merged.keys.filter((key) => !contextKeys.has(key));
+    filters.value = omitContextFilterKeys(merged.filters, contextKeys);
     extraFiltersState.value = { ...(props.extraFilters ?? {}) };
-    contextFiltersState.value = { ...(props.contextFilters ?? {}) };
 
     if (!tableState.value) {
         return;
@@ -704,7 +783,7 @@ const applyExternalQuery = (resetPage: boolean): void => {
         sortField?: string;
         sortOrder?: 1 | -1;
     } = {
-        filters: merged.filters,
+        filters: filters.value,
     };
 
     if (resetPage) {
@@ -719,55 +798,67 @@ const applyExternalQuery = (resetPage: boolean): void => {
     store.patch(props.tableKey, patch);
 };
 
+const invalidateForContextChange = (): void => {
+    loadRequests.cancel();
+    exportRequests.cancel();
+    exporting.value = false;
+    clearSelection();
+    clearExpandedRows();
+    if (tableState.value) {
+        store.patch(props.tableKey, buildContextInvalidationPatch());
+    }
+};
+
 watch(externalSignature, (signature) => {
     if (!hydrated || signature === lastExternalSignature) {
         return;
     }
 
-    const nextContextFilters = { ...(props.contextFilters ?? {}) };
-    const contextChanged = hasContextFiltersChanged(lastContextFilters, nextContextFilters);
+    const nextContextSignature = contextSignature.value;
+    const contextChanged = nextContextSignature !== lastContextSignature;
     lastExternalSignature = signature;
-    lastContextFilters = nextContextFilters;
+    lastContextSignature = nextContextSignature;
 
     if (contextChanged) {
-        loadRequests.cancel();
-        exportRequests.cancel();
-        exporting.value = false;
-        if (tableState.value) {
-            store.patch(props.tableKey, {
-                ...buildContextInvalidationPatch(),
-                loading: false,
-            });
-        }
+        invalidateForContextChange();
     }
 
     applyExternalQuery(true);
-    fetchData();
+
+    if (areMandatoryContextFiltersValid(contextFiltersState.value)) {
+        fetchData();
+    }
 });
 
 onMounted(() => {
     document.addEventListener('mousedown', preserveFilterOverlayOnPrimeOverlayInteraction, true);
     document.addEventListener('click', preserveFilterOverlayOnPrimeOverlayInteraction, true);
 
+    contextFiltersState.value = snapshotContextFilters(props.contextFilters);
+    lastContextSignature = serializeContextFilters(contextFiltersState.value);
+
     const initialFilters = initFilters();
+    const contextKeys = collectContextFilterKeys(contextFiltersState.value);
+    const controlledIncoming = omitContextFilterKeys(
+        props.controlledFilters ?? {},
+        contextKeys,
+    );
     const merged = mergeControlledFilters({
         current: initialFilters,
-        incoming: props.controlledFilters ?? {},
+        incoming: controlledIncoming,
         previousKeys: [],
         columns: props.columns,
     });
-    pinnedFilterKeys.value = merged.keys;
-    filters.value = merged.filters;
+    pinnedFilterKeys.value = merged.keys.filter((key) => !contextKeys.has(key));
+    filters.value = omitContextFilterKeys(merged.filters, contextKeys);
     extraFiltersState.value = { ...(props.extraFilters ?? {}) };
-    contextFiltersState.value = { ...(props.contextFilters ?? {}) };
-    lastContextFilters = { ...(props.contextFilters ?? {}) };
 
     store.init(props.tableKey, {
         rows: props.defaultRows,
         sortField: props.controlledSort?.field ?? props.defaultSortField,
         sortOrder: props.controlledSort?.order
             ?? (props.defaultSortOrder !== undefined ? (Number(props.defaultSortOrder) as 1 | -1) : undefined),
-        filters: merged.filters,
+        filters: filters.value,
     });
 
     const hidden = readHiddenColumnState(storageKey.value, props.columns);
@@ -842,62 +933,70 @@ const onGlobalSearchChange = (): void => {
 provide('refreshTable', refreshData);
 
 const clearFilters = () => {
+    const contextKeys = contextFilterKeys.value;
     const clearedFilters: Record<string, DataTableFilter> = {};
-    props.columns.forEach((col) => {
-        if (col.filter !== false) {
-            const filterConfig = getFilterConfig(col);
-            const filterKey = resolveFilterKey(col);
 
-            if (col.defaultFilter) {
-                clearedFilters[filterKey] = col.defaultFilter as DataTableFilter;
-            } else if (filterConfig?.constraints?.length) {
-                clearedFilters[filterKey] = {
-                    operator: filterConfig.operator || 'and',
-                    constraints: filterConfig.constraints,
-                } as DataTableFilter;
-            } else {
-                clearedFilters[filterKey] = {
-                    operator: filterConfig?.operator || 'and',
-                    constraints: [
-                        {
-                            value: null,
-                            matchMode: getDefaultMatchMode(col, filterConfig),
-                        },
-                    ],
-                };
-            }
+    props.columns.forEach((col) => {
+        if (col.filter === false) {
+            return;
+        }
+
+        const filterKey = resolveFilterKey(col);
+        if (contextKeys.has(filterKey)) {
+            return;
+        }
+
+        const filterConfig = getFilterConfig(col);
+
+        if (col.defaultFilter) {
+            clearedFilters[filterKey] = col.defaultFilter as DataTableFilter;
+        } else if (filterConfig?.constraints?.length) {
+            clearedFilters[filterKey] = {
+                operator: filterConfig.operator || 'and',
+                constraints: filterConfig.constraints,
+            } as DataTableFilter;
+        } else {
+            clearedFilters[filterKey] = {
+                operator: filterConfig?.operator || 'and',
+                constraints: [
+                    {
+                        value: null,
+                        matchMode: getDefaultMatchMode(col, filterConfig),
+                    },
+                ],
+            };
         }
     });
 
+    contextFiltersState.value = snapshotContextFilters(props.contextFilters);
+    const controlledIncoming = omitContextFilterKeys(
+        props.controlledFilters ?? {},
+        contextKeys,
+    );
     const merged = mergeControlledFilters({
         current: clearedFilters,
-        incoming: props.controlledFilters ?? {},
+        incoming: controlledIncoming,
         previousKeys: [],
         columns: props.columns,
     });
-    pinnedFilterKeys.value = merged.keys;
-    filters.value = merged.filters;
+    pinnedFilterKeys.value = merged.keys.filter((key) => !contextKeys.has(key));
+    filters.value = omitContextFilterKeys(merged.filters, contextKeys);
     extraFiltersState.value = { ...(props.extraFilters ?? {}) };
-    contextFiltersState.value = { ...(props.contextFilters ?? {}) };
     store.patch(props.tableKey, {
-        filters: merged.filters,
+        filters: filters.value,
         globalFilter: undefined,
         first: 0,
     });
-    emit('filter-change', merged.filters);
+    emit('filter-change', filters.value);
     fetchData();
 };
 
 const clearSingleFilter = (field: string): void => {
-    if (extraFiltersState.value[field]) {
+    if (contextFilterKeys.value.has(field)) {
         return;
     }
 
-    // Context-only keys are not user-editable; ignore removal attempts.
-    if (
-        contextFiltersState.value[field]
-        && !Object.prototype.hasOwnProperty.call(filters.value, field)
-    ) {
+    if (extraFiltersState.value[field]) {
         return;
     }
 
@@ -1078,6 +1177,16 @@ const exportTable = async () => {
         return;
     }
 
+    const scoped = resolveScopedRequestFilters({
+        columnFilters: tableState.value.filters as Record<string, DataTableFilter>,
+        extraFilters: extraFiltersState.value,
+        contextFilters: contextFiltersState.value,
+    });
+
+    if (!scoped.allowed) {
+        return;
+    }
+
     const ticket = exportRequests.begin('export', getRequestContext());
     if (!ticket) {
         return;
@@ -1085,16 +1194,10 @@ const exportTable = async () => {
     exporting.value = true;
 
     try {
-        const cleanedFilters = mergeRequestFilters(
-            cleanFilters(tableState.value.filters as Record<string, DataTableFilter>),
-            cleanFilters(extraFiltersState.value),
-            cleanFilters(contextFiltersState.value),
-        );
-
         const params: Record<string, unknown> = {
             first: tableState.value.first,
             rows: tableState.value.rows,
-            filters: cleanedFilters,
+            filters: scoped.filters,
             global: tableState.value.globalFilter,
             export: 1,
         };
